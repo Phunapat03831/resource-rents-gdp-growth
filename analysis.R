@@ -1,306 +1,387 @@
-# Matched-pairs analysis in R
-# Main window: 1970-2021 (the longest observed overlap of the two WDI indicators)
-# Run this script from the root folder of the resource-rents-gdp-growth repository.
+# Full report-aligned analysis: resource rents and GDP per capita growth
+# Run from the repository root with source("run_all.R") or source("analysis.R").
+# Base R only. Data window: 1970-2021.
 
-required_packages <- c("readr", "dplyr", "tidyr", "stringr", "ggplot2")
-missing_packages <- required_packages[
-  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+options(stringsAsFactors = FALSE, scipen = 999)
+
+root <- getwd()
+raw_file <- file.path(root, "data", "raw", "wdi_growth_rents_1960_2025.csv")
+list_file <- file.path(root, "data", "whitelist", "country_list_to_review.csv")
+out_dir <- file.path(root, "results")
+fig_dir <- file.path(out_dir, "figures")
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+if (!file.exists(raw_file) || !file.exists(list_file)) {
+  stop("Run from the repository root; expected WDI and whitelist files under data/.")
+}
+
+years <- 1970:2021
+year_cols <- paste0(years, " [YR", years, "]")
+wdi <- read.csv(raw_file, check.names = FALSE, na.strings = c("..", ""),
+                fileEncoding = "UTF-8-BOM")
+economy_list <- read.csv(list_file, check.names = FALSE, colClasses = "character",
+                         fileEncoding = "UTF-8-BOM")
+
+needed <- c("Country Name", "Country Code", "Series Name", "Series Code", year_cols)
+if (!all(needed %in% names(wdi))) stop("WDI file is missing expected columns.")
+if (!all(c("Country Code", "Country Name") %in% names(economy_list))) {
+  stop("Whitelist must include Country Code and Country Name.")
+}
+
+codes <- unique(trimws(na.omit(economy_list[["Country Code"]])))
+series_codes <- c("NY.GDP.TOTL.RT.ZS", "NY.GDP.PCAP.KD.ZG")
+selected <- wdi[
+  trimws(wdi[["Country Code"]]) %in% codes &
+    wdi[["Series Code"]] %in% series_codes,
+  needed
 ]
-if (length(missing_packages) > 0) {
-  stop(
-    "Install these packages first: ",
-    paste(missing_packages, collapse = ", "),
-    "\nRun: install.packages(c(",
-    paste(sprintf('"%s"', missing_packages), collapse = ", "),
-    "))"
-  )
+if (anyDuplicated(selected[c("Country Code", "Series Code")])) {
+  stop("Duplicate Country Code + Series Code rows; inspect the raw WDI file.")
 }
 
-suppressPackageStartupMessages({
-  library(readr)
-  library(dplyr)
-  library(tidyr)
-  library(stringr)
-  library(ggplot2)
-})
-
-START_YEAR <- 1970L
-END_YEAR <- 2021L
-RENT_SERIES <- "NY.GDP.TOTL.RT.ZS"
-GROWTH_SERIES <- "NY.GDP.PCAP.KD.ZG"
-
-raw_file <- file.path("data", "raw", "wdi_growth_rents_1960_2025.csv")
-whitelist_file <- file.path("data", "whitelist", "country_list_to_review.csv")
-results_dir <- file.path("results")
-figures_dir <- file.path(results_dir, "figures")
-
-if (!file.exists(raw_file) || !file.exists(whitelist_file)) {
-  stop(
-    "Set the R working directory to the repository root. Expected to find:\n",
-    raw_file, "\n", whitelist_file
+to_long <- function(series_code, output_name) {
+  z <- selected[selected[["Series Code"]] == series_code, , drop = FALSE]
+  if (nrow(z) == 0L) stop("WDI series not found: ", series_code)
+  vals <- as.matrix(z[, year_cols, drop = FALSE])
+  vals <- suppressWarnings(matrix(as.numeric(vals), nrow = nrow(z)))
+  ans <- data.frame(
+    country_code = rep(trimws(z[["Country Code"]]), each = length(years)),
+    country_name = rep(z[["Country Name"]], each = length(years)),
+    year = rep(years, times = nrow(z)),
+    value = as.vector(t(vals)),
+    stringsAsFactors = FALSE
   )
+  names(ans)[4] <- output_name
+  ans
 }
 
-dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
-
-# Read all fields as text first so WDI codes and year labels stay unchanged.
-wdi <- read_csv(
-  raw_file,
-  na = c("..", ""),
-  col_types = cols(.default = col_character()),
-  show_col_types = FALSE,
-  progress = FALSE
+rents <- to_long("NY.GDP.TOTL.RT.ZS", "rents_pct_gdp")
+growth <- to_long("NY.GDP.PCAP.KD.ZG", "gdp_pc_growth_pct")
+panel_all <- merge(
+  rents,
+  growth[, c("country_code", "year", "gdp_pc_growth_pct")],
+  by = c("country_code", "year"),
+  all = TRUE
 )
-country_list <- read_csv(
-  whitelist_file,
-  col_types = cols(.default = col_character()),
-  show_col_types = FALSE,
-  progress = FALSE
+panel_all <- panel_all[order(panel_all$country_code, panel_all$year), ]
+panel <- panel_all[
+  complete.cases(panel_all[, c("rents_pct_gdp", "gdp_pc_growth_pct")]),
+]
+if (anyDuplicated(panel[c("country_code", "year")])) {
+  stop("Duplicate country/economy-year records after merging.")
+}
+
+make_pairs <- function(probabilities, min_tail = 3L) {
+  rows <- list()
+  equal_cutoffs <- 0L
+  short_tails <- 0L
+  for (code in sort(unique(panel$country_code))) {
+    g <- panel[panel$country_code == code, , drop = FALSE]
+    g <- g[order(g$year), , drop = FALSE]
+    cuts <- as.numeric(quantile(
+      g$rents_pct_gdp, probabilities, type = 7, names = FALSE, na.rm = TRUE
+    ))
+    if (cuts[1] >= cuts[2]) {
+      equal_cutoffs <- equal_cutoffs + 1L
+      next
+    }
+    low <- g[g$rents_pct_gdp <= cuts[1], , drop = FALSE]
+    high <- g[g$rents_pct_gdp >= cuts[2], , drop = FALSE]
+    if (nrow(low) < min_tail || nrow(high) < min_tail) {
+      short_tails <- short_tails + 1L
+      next
+    }
+    rows[[length(rows) + 1L]] <- data.frame(
+      country_code = code,
+      country_name = g$country_name[1],
+      first_year = min(g$year),
+      last_year = max(g$year),
+      complete_years = nrow(g),
+      rent_cutoff_low = cuts[1],
+      rent_cutoff_high = cuts[2],
+      rent_span = cuts[2] - cuts[1],
+      low_years = nrow(low),
+      high_years = nrow(high),
+      mean_growth_low = mean(low$gdp_pc_growth_pct),
+      mean_growth_high = mean(high$gdp_pc_growth_pct),
+      stringsAsFactors = FALSE
+    )
+  }
+  result <- do.call(rbind, rows)
+  result$difference_high_minus_low <-
+    result$mean_growth_high - result$mean_growth_low
+  list(data = result, equal_cutoffs = equal_cutoffs, short_tails = short_tails)
+}
+
+main_obj <- make_pairs(c(1 / 3, 2 / 3))
+quart_obj <- make_pairs(c(0.25, 0.75))
+main <- main_obj$data
+quart <- quart_obj$data
+d <- main$difference_high_minus_low
+qdiff <- quart$difference_high_minus_low
+
+if (nrow(main) != 189L) {
+  stop("Main matched-pair count differs from the report's 189.")
+}
+if (nrow(quart) != 187L) {
+  stop("P25/P75 matched-pair count differs from the report's 187.")
+}
+
+# Question 1: paired t-test and supplementary Wilcoxon signed-rank test.
+t_main <- t.test(d, mu = 0, alternative = "two.sided", conf.level = 0.95)
+wilcox_main <- wilcox.test(
+  d, mu = 0, alternative = "two.sided", exact = FALSE, correct = FALSE
 )
 
-country_codes <- country_list %>%
-  filter(!is.na(`Country Code`)) %>%
-  pull(`Country Code`) %>%
-  trimws() %>%
-  unique()
-
-year_columns <- names(wdi)[
-  str_detect(names(wdi), "^\\d{4} \\[YR\\d{4}\\]$")
-]
-year_numbers <- as.integer(str_extract(year_columns, "^\\d{4}"))
-year_columns <- year_columns[
-  year_numbers >= START_YEAR & year_numbers <= END_YEAR
-]
-if (length(year_columns) == 0) {
-  stop("No WDI year columns found for 1970-2021.")
-}
-
-selected <- wdi %>%
-  filter(
-    trimws(`Country Code`) %in% country_codes,
-    `Series Code` %in% c(RENT_SERIES, GROWTH_SERIES)
-  ) %>%
-  select(`Country Name`, `Country Code`, `Series Code`, all_of(year_columns))
-
-duplicates <- selected %>%
-  count(`Country Code`, `Series Code`) %>%
-  filter(n > 1)
-if (nrow(duplicates) > 0) {
-  stop("Duplicate Country Code × Series Code rows found. Check the source CSV.")
-}
-
-long_data <- selected %>%
-  pivot_longer(
-    cols = all_of(year_columns),
-    names_to = "year_label",
-    values_to = "value"
-  ) %>%
-  mutate(
-    Year = as.integer(str_extract(year_label, "^\\d{4}")),
-    value = as.numeric(value)
-  ) %>%
-  filter(Year >= START_YEAR, Year <= END_YEAR)
-
-panel <- long_data %>%
-  select(`Country Name`, `Country Code`, Year, `Series Code`, value) %>%
-  pivot_wider(
-    names_from = `Series Code`,
-    values_from = value
-  ) %>%
-  rename(
-    resource_rents_pct_gdp = `NY.GDP.TOTL.RT.ZS`,
-    gdp_pc_growth_pct = `NY.GDP.PCAP.KD.ZG`
-  ) %>%
-  filter(
-    is.finite(resource_rents_pct_gdp),
-    is.finite(gdp_pc_growth_pct)
-  ) %>%
-  arrange(`Country Code`, Year)
-
-if (anyDuplicated(panel[c("Country Code", "Year")]) > 0) {
-  stop("Duplicate Country Code × Year rows found after combining indicators.")
-}
-
-# Create one low-rent and high-rent mean for each country/economy.
-pair_rows <- list()
-excluded_fewer_than_6_years <- 0L
-excluded_equal_cutoffs <- 0L
-excluded_too_few_in_group <- 0L
-
-for (code in unique(panel$`Country Code`)) {
-  g <- panel %>%
-    filter(`Country Code` == code) %>%
-    arrange(Year)
-
-  if (nrow(g) < 6L) {
-    excluded_fewer_than_6_years <- excluded_fewer_than_6_years + 1L
+# Question 2: within-economy Spearman rho and a sign test across economies.
+rho_rows <- list()
+eligible10 <- 0L
+constant10 <- 0L
+for (code in sort(unique(panel$country_code))) {
+  g <- panel[panel$country_code == code, , drop = FALSE]
+  if (nrow(g) < 10L) next
+  eligible10 <- eligible10 + 1L
+  if (length(unique(g$rents_pct_gdp)) < 2L ||
+      length(unique(g$gdp_pc_growth_pct)) < 2L) {
+    constant10 <- constant10 + 1L
     next
   }
-
-  cutoffs <- as.numeric(quantile(
-    g$resource_rents_pct_gdp,
-    probs = c(1 / 3, 2 / 3),
-    type = 7,       # linear interpolation; matches pandas' default linear quantile
-    names = FALSE
-  ))
-  low_cutoff <- cutoffs[1]
-  high_cutoff <- cutoffs[2]
-
-  if (low_cutoff >= high_cutoff) {
-    excluded_equal_cutoffs <- excluded_equal_cutoffs + 1L
-    next
-  }
-
-  low_group <- g %>% filter(resource_rents_pct_gdp <= low_cutoff)
-  high_group <- g %>% filter(resource_rents_pct_gdp >= high_cutoff)
-
-  if (nrow(low_group) < 3L || nrow(high_group) < 3L) {
-    excluded_too_few_in_group <- excluded_too_few_in_group + 1L
-    next
-  }
-
-  pair_rows[[length(pair_rows) + 1L]] <- tibble(
-    analysis_window = "1970-2021 main",
-    `Country Code` = code,
-    `Country Name` = g$`Country Name`[[1]],
-    observed_first_joint_year = min(g$Year),
-    observed_last_joint_year = max(g$Year),
-    complete_country_years = nrow(g),
-    low_rent_cutoff_pct_gdp = low_cutoff,
-    high_rent_cutoff_pct_gdp = high_cutoff,
-    low_rent_years = nrow(low_group),
-    high_rent_years = nrow(high_group),
-    mean_growth_low_rents_pct = mean(low_group$gdp_pc_growth_pct),
-    mean_growth_high_rents_pct = mean(high_group$gdp_pc_growth_pct)
+  rho_rows[[length(rho_rows) + 1L]] <- data.frame(
+    country_code = code,
+    country_name = g$country_name[1],
+    years = nrow(g),
+    rho = cor(g$rents_pct_gdp, g$gdp_pc_growth_pct, method = "spearman"),
+    stringsAsFactors = FALSE
   )
 }
-
-country_pairs <- bind_rows(pair_rows) %>%
-  mutate(
-    difference_high_minus_low_pp =
-      mean_growth_high_rents_pct - mean_growth_low_rents_pct
-  ) %>%
-  arrange(`Country Code`)
-
-if (nrow(country_pairs) == 0) {
-  stop("No eligible country/economy pairs were created.")
-}
-
-differences <- country_pairs$difference_high_minus_low_pp
-n_pairs <- length(differences)
-
-# Paired t-test is equivalent to a one-sample t-test on the paired differences.
-paired_t <- t.test(
-  country_pairs$mean_growth_high_rents_pct,
-  country_pairs$mean_growth_low_rents_pct,
-  paired = TRUE,
+rhos <- do.call(rbind, rho_rows)
+sign_rho <- binom.test(
+  sum(rhos$rho > 0), sum(rhos$rho != 0), p = 0.5,
   alternative = "two.sided"
 )
 
-# Wilcoxon signed-rank. R calls its positive-rank statistic V; we also calculate
-# the two-sided W = min(W+, W-) for comparison with common software output.
-wilcoxon <- wilcox.test(
-  country_pairs$mean_growth_high_rents_pct,
-  country_pairs$mean_growth_low_rents_pct,
-  paired = TRUE,
-  alternative = "two.sided",
-  exact = FALSE,
-  correct = FALSE
+# Question 3: sign test for the direction of each paired difference.
+sign_main <- binom.test(
+  sum(d > 0), sum(d != 0), p = 0.5, alternative = "two.sided"
 )
 
-nonzero_differences <- differences[differences != 0]
-difference_ranks <- rank(abs(nonzero_differences), ties.method = "average")
-rank_sum_positive <- sum(difference_ranks[nonzero_differences > 0])
-rank_sum_negative <- sum(difference_ranks[nonzero_differences < 0])
-wilcoxon_w_two_sided <- min(rank_sum_positive, rank_sum_negative)
-
-mean_difference <- mean(differences)
-sd_difference <- sd(differences)
-se_difference <- sd_difference / sqrt(n_pairs)
-positive_pairs <- sum(differences > 0)
-negative_pairs <- sum(differences < 0)
-tied_pairs <- sum(differences == 0)
-
-summary_row <- tibble(
-  analysis_window = "1970-2021 main",
-  complete_country_years = nrow(panel),
-  whitelisted_country_economies = length(country_codes),
-  units_with_joint_data = n_distinct(panel$`Country Code`),
-  units_without_joint_data =
-    length(setdiff(country_codes, unique(panel$`Country Code`))),
-  country_pairs = n_pairs,
-  excluded_fewer_than_6_joint_years = excluded_fewer_than_6_years,
-  excluded_identical_percentile_cutoffs = excluded_equal_cutoffs,
-  excluded_too_few_years_in_low_or_high_group = excluded_too_few_in_group,
-  mean_growth_low_rents_pct = mean(country_pairs$mean_growth_low_rents_pct),
-  mean_growth_high_rents_pct = mean(country_pairs$mean_growth_high_rents_pct),
-  mean_difference_high_minus_low_pp = mean_difference,
-  sd_paired_difference_pp = sd_difference,
-  se_paired_difference_pp = se_difference,
-  ci_95_low_pp = paired_t$conf.int[1],
-  ci_95_high_pp = paired_t$conf.int[2],
-  paired_t_statistic = unname(paired_t$statistic),
-  degrees_of_freedom = unname(paired_t$parameter),
-  paired_t_p_value_two_sided = paired_t$p.value,
-  wilcoxon_statistic_two_sided = wilcoxon_w_two_sided,
-  wilcoxon_V_as_reported_by_R = unname(wilcoxon$statistic),
-  wilcoxon_p_value_two_sided = wilcoxon$p.value,
-  positive_country_differences = positive_pairs,
-  negative_country_differences = negative_pairs,
-  tied_country_differences = tied_pairs
+# Question 4: sensitivity analysis with P25/P75 cutoffs.
+t_quart <- t.test(qdiff, mu = 0, alternative = "two.sided", conf.level = 0.95)
+wilcox_quart <- wilcox.test(
+  qdiff, mu = 0, alternative = "two.sided", exact = FALSE, correct = FALSE
 )
 
-write_csv(summary_row, file.path(results_dir, "r_analysis_summary.csv"))
-write_csv(country_pairs, file.path(results_dir, "r_country_pairs.csv"))
+# Question 5: Spearman correlation between cutoff gap and paired growth gap.
+q5 <- cor.test(main$rent_span, d, method = "spearman", exact = FALSE)
 
-plot_data <- country_pairs %>%
-  arrange(difference_high_minus_low_pp) %>%
-  mutate(pair_order = row_number())
-
-paired_plot <- ggplot(
-  plot_data,
-  aes(x = pair_order, y = difference_high_minus_low_pp)
-) +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "#374151") +
-  geom_hline(yintercept = mean_difference, color = "#d97706", linewidth = 0.9) +
-  geom_point(color = "#2f80b7", alpha = 0.68, size = 2) +
-  labs(
-    title = "GDP per capita growth difference by economy, 1970-2021",
-    subtitle = paste0(
-      "High-rent mean minus low-rent mean; one paired difference per economy (n = ",
-      n_pairs, ")"
-    ),
-    x = "Countries/economies, ordered by paired difference",
-    y = "Difference in mean annual growth (percentage points)"
-  ) +
-  theme_minimal(base_size = 13)
-
-ggsave(
-  filename = file.path(figures_dir, "r_paired_differences.png"),
-  plot = paired_plot,
-  width = 10,
-  height = 6,
-  dpi = 180
+# Data availability over selected economies and analysis years.
+potential <- length(codes) * length(years)
+availability <- data.frame(
+  item = c(
+    "Selected economies", "Possible economy-years", "Rents observed",
+    "GDP per capita growth observed", "Both indicators observed",
+    "Missing rents", "Missing GDP per capita growth"
+  ),
+  count = c(
+    length(codes), potential, sum(!is.na(rents$rents_pct_gdp)),
+    sum(!is.na(growth$gdp_pc_growth_pct)), nrow(panel),
+    potential - sum(!is.na(rents$rents_pct_gdp)),
+    potential - sum(!is.na(growth$gdp_pc_growth_pct))
+  ),
+  stringsAsFactors = FALSE
 )
 
-cat("\nMatched-pairs main analysis: 1970-2021\n")
-cat("Complete country-years:", format(nrow(panel), big.mark = ","), "\n")
-cat("Units with both indicators:", n_distinct(panel$`Country Code`), "\n")
-cat("Paired units analyzed:", n_pairs, "\n")
-cat("Mean GDP per capita growth, low rents:",
-    sprintf("%.4f%%", summary_row$mean_growth_low_rents_pct), "\n")
-cat("Mean GDP per capita growth, high rents:",
-    sprintf("%.4f%%", summary_row$mean_growth_high_rents_pct), "\n")
-cat("Mean paired difference (high - low):",
-    sprintf("%.4f percentage points", mean_difference), "\n")
-cat("95% confidence interval:",
-    sprintf("[%.4f, %.4f]", paired_t$conf.int[1], paired_t$conf.int[2]), "\n")
-cat("Paired t-test:",
-    sprintf("t(%d) = %.4f, p = %.6g",
-            as.integer(paired_t$parameter), paired_t$statistic, paired_t$p.value), "\n")
-cat("Wilcoxon signed-rank:",
-    sprintf("two-sided W = %.0f; R's V = %.0f; p = %.6g",
-            wilcoxon_w_two_sided, wilcoxon$statistic, wilcoxon$p.value), "\n")
-cat("Positive / negative / tied pairs:",
-    positive_pairs, "/", negative_pairs, "/", tied_pairs, "\n")
-cat("\nSaved tables in results/ and graph in results/figures/r_paired_differences.png\n")
+# Flag potential outliers and adjacent-year changes; do not remove them.
+iqr_flags <- 0L
+flag_economies <- 0L
+for (code in main$country_code) {
+  x <- panel$rents_pct_gdp[panel$country_code == code]
+  q <- quantile(x, c(0.25, 0.75), type = 7, names = FALSE)
+  fence <- c(q[1] - 1.5 * diff(q), q[2] + 1.5 * diff(q))
+  nflag <- sum(x < fence[1] | x > fence[2])
+  iqr_flags <- iqr_flags + nflag
+  if (nflag > 0L) flag_economies <- flag_economies + 1L
+}
+
+jumps <- list()
+persistence <- logical()
+for (code in main$country_code) {
+  g <- panel[panel$country_code == code, , drop = FALSE]
+  g <- g[order(g$year), , drop = FALSE]
+  cuts <- as.numeric(quantile(
+    g$rents_pct_gdp, c(1 / 3, 2 / 3), type = 7, names = FALSE
+  ))
+  label <- ifelse(
+    g$rents_pct_gdp <= cuts[1], "Low",
+    ifelse(g$rents_pct_gdp >= cuts[2], "High", "Middle")
+  )
+  ix <- which(diff(g$year) == 1L)
+  if (length(ix) > 0L) {
+    jumps[[length(jumps) + 1L]] <- data.frame(
+      country_code = code,
+      country_name = g$country_name[ix],
+      year_from = g$year[ix],
+      year_to = g$year[ix + 1L],
+      rent_change = g$rents_pct_gdp[ix + 1L] - g$rents_pct_gdp[ix],
+      stringsAsFactors = FALSE
+    )
+    eligible <- ix[
+      label[ix] %in% c("Low", "High") &
+        label[ix + 1L] %in% c("Low", "High")
+    ]
+    persistence <- c(persistence, label[eligible] == label[eligible + 1L])
+  }
+}
+jump_df <- do.call(rbind, jumps)
+diagnostics <- data.frame(
+  diagnostic = c(
+    "Rents minimum", "Rents maximum", "Negative rents",
+    "Adjacent-year absolute change >20 pp",
+    "Adjacent-year absolute change >40 pp",
+    "Within-economy 1.5 IQR flags", "Economies with IQR flags",
+    "Adjacent low/high tail pairs", "Same tail in consecutive years"
+  ),
+  result = c(
+    min(panel$rents_pct_gdp), max(panel$rents_pct_gdp),
+    sum(panel$rents_pct_gdp < 0),
+    sum(abs(jump_df$rent_change) > 20),
+    sum(abs(jump_df$rent_change) > 40),
+    iqr_flags, flag_economies, length(persistence), sum(persistence)
+  ),
+  stringsAsFactors = FALSE
+)
+
+test_results <- data.frame(
+  question = 1:5,
+  test = c(
+    "Paired t-test, P33/P67",
+    "Sign test of country Spearman rho",
+    "Sign test of paired differences",
+    "Paired t-test, P25/P75",
+    "Spearman: rent span vs growth difference"
+  ),
+  n = c(nrow(main), nrow(rhos), sum(d != 0), nrow(quart), nrow(main)),
+  statistic = c(
+    unname(t_main$statistic), NA_real_, sum(d > 0),
+    unname(t_quart$statistic), unname(q5$estimate)
+  ),
+  p_value = c(
+    t_main$p.value, sign_rho$p.value, sign_main$p.value,
+    t_quart$p.value, q5$p.value
+  ),
+  stringsAsFactors = FALSE
+)
+
+write.csv(panel, file.path(out_dir, "report_complete_country_year_panel.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(main, file.path(out_dir, "report_main_country_pairs.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(quart, file.path(out_dir, "report_quartile_sensitivity_pairs.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(rhos, file.path(out_dir, "report_country_spearman.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(availability, file.path(out_dir, "report_data_availability.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(jump_df, file.path(out_dir, "report_adjacent_year_rent_changes.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(diagnostics, file.path(out_dir, "report_diagnostics.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(test_results, file.path(out_dir, "report_test_results.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(
+  data.frame(
+    test = c("Main Wilcoxon", "P25/P75 Wilcoxon"),
+    p_value = c(wilcox_main$p.value, wilcox_quart$p.value)
+  ),
+  file.path(out_dir, "report_wilcoxon_sensitivity.csv"),
+  row.names = FALSE, fileEncoding = "UTF-8"
+)
+
+# Figures used in the report.
+png(file.path(fig_dir, "report_fig1_paired_differences.png"),
+    width = 1500, height = 800, res = 150)
+ord <- sort(d)
+plot(
+  seq_along(ord), ord, pch = 19, col = "#277da1", cex = 0.7,
+  xlab = "Economies ordered by paired difference",
+  ylab = "High minus low mean growth (percentage points)",
+  main = "Paired differences in GDP per capita growth"
+)
+abline(h = 0, lty = 2, col = "#555555")
+abline(h = mean(d), col = "#d97706", lwd = 2)
+dev.off()
+
+png(file.path(fig_dir, "report_fig2_country_spearman.png"),
+    width = 1200, height = 800, res = 150)
+hist(rhos$rho, breaks = 20, col = "#4f8f7c", border = "white",
+     xlab = "Country-level Spearman rho",
+     main = "Within-economy rank correlations")
+abline(v = 0, lty = 2)
+abline(v = median(rhos$rho), col = "#d97706", lwd = 2)
+dev.off()
+
+png(file.path(fig_dir, "report_fig3_cutoff_sensitivity.png"),
+    width = 1200, height = 650, res = 150)
+est <- c(mean(d), mean(qdiff))
+ci <- rbind(t_main$conf.int, t_quart$conf.int)
+plot(
+  est, 1:2, xlim = range(ci, 0), yaxt = "n", pch = 19,
+  xlab = "Mean high-minus-low difference (pp), 95% CI", ylab = "",
+  main = "Sensitivity to within-economy rent cutoffs"
+)
+axis(2, at = 1:2, labels = c("P33/P67", "P25/P75"), las = 1)
+segments(ci[, 1], 1:2, ci[, 2], 1:2, lwd = 2)
+abline(v = 0, lty = 2)
+dev.off()
+
+png(file.path(fig_dir, "report_fig4_rent_gap_scatter.png"),
+    width = 1200, height = 800, res = 150)
+plot(
+  main$rent_span, d, log = "x", pch = 19,
+  col = adjustcolor("#5b6c8f", alpha.f = 0.65),
+  xlab = "Rent cutoff gap P67-P33 (% of GDP, log scale)",
+  ylab = "High minus low mean growth (pp)",
+  main = "Rent-group separation and growth difference"
+)
+abline(h = 0, lty = 2)
+dev.off()
+
+png(file.path(fig_dir, "report_fig5_difference_qq.png"),
+    width = 900, height = 900, res = 150)
+qqnorm(d, pch = 19, col = adjustcolor("#277da1", alpha.f = 0.65),
+       main = "Q-Q diagnostic: paired differences")
+qqline(d, col = "#d97706", lwd = 2)
+dev.off()
+
+report <- c(
+  "WDI resource rents and GDP per capita growth: five-question analysis",
+  sprintf("Period: %d-%d; selected economies: %d", min(years), max(years), length(codes)),
+  sprintf(
+    "Complete economy-years: %d; economies with data: %d; main pairs: %d",
+    nrow(panel), length(unique(panel$country_code)), nrow(main)
+  ),
+  sprintf(
+    "Main difference: %.6f pp; 95%% CI [%.6f, %.6f]; t(%d)=%.6f; p=%.9g",
+    mean(d), t_main$conf.int[1], t_main$conf.int[2],
+    unname(t_main$parameter), unname(t_main$statistic), t_main$p.value
+  ),
+  sprintf(
+    "Main Wilcoxon p=%.9g; paired sign-test p=%.9g",
+    wilcox_main$p.value, sign_main$p.value
+  ),
+  sprintf(
+    "Country Spearman median=%.6f; positive=%d; negative=%d; sign-test p=%.9g",
+    median(rhos$rho), sum(rhos$rho > 0), sum(rhos$rho < 0), sign_rho$p.value
+  ),
+  sprintf(
+    "P25/P75: n=%d; mean difference=%.6f pp; t-test p=%.9g; Wilcoxon p=%.9g",
+    nrow(quart), mean(qdiff), t_quart$p.value, wilcox_quart$p.value
+  ),
+  sprintf(
+    "Rent span vs growth difference: rho=%.6f; p=%.9g",
+    unname(q5$estimate), q5$p.value
+  ),
+  "Interpretation is associational; the design does not identify causal effects."
+)
+writeLines(report, file.path(out_dir, "report_analysis_summary.txt"), useBytes = TRUE)
+cat(paste(report, collapse = "\n"), "\n")
